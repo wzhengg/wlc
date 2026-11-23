@@ -10,10 +10,6 @@
 
 #define align_pow2(x, a) (((x)+(a)-1) & ~((a)-1))
 
-// 0 is reserved for null
-// 1 is implicitly assigned to wl_display
-static u32 id = 2;
-
 #define RINGSIZE (1 << 16) // 65536
 static u8 recv_ring[RINGSIZE];
 static u8 send_ring[RINGSIZE];
@@ -74,82 +70,147 @@ static void ring_buffer_push_string(RingBuffer *ring_buffer, char *s, u32 size)
 	}
 }
 
-// TODO: codegen
+// 0 is reserved for null
+// 1 is implicitly assigned to wl_display
+static u32 id = 2;
+
+typedef struct WL_Display WL_Display;
+typedef struct WL_Object WL_Object;
 
 typedef struct {
-	u32 id;
-	s32 fd;
+	WL_Object **data;
+	u64 cap;
+	u64 len;
+} ObjectTable;
 
-	RingBuffer in;
-	RingBuffer out;
-} WL_Display;
-
-typedef struct {
-	u32 id;
-} WL_Callback;
-
-typedef struct {
+struct WL_Object {
 	u32 id;
 	WL_Display *display;
-} WL_Registry;
+};
+
+struct WL_Display {
+	WL_Object object;
+	s32 fd;
+	RingBuffer in;
+	RingBuffer out;
+	ObjectTable objects;
+};
 
 typedef u64 wl_msghdr;
 
+// MurmurHash3
+static u32 hash32(u32 x)
+{
+	x ^= x >> 16;
+	x *= 0x85ebca6b;
+	x ^= x >> 13;
+	x *= 0xc2b2ae35;
+	x ^= x >> 16;
+	return x;
+}
+
+static ObjectTable object_table_new(u64 cap)
+{
+	ObjectTable table = {0};
+	// TODO: remove malloc
+	WL_Object **data = malloc(cap * sizeof(WL_Object *));
+	if (data) {
+		table.data = data;
+		table.cap = cap;
+		table.len = 0;
+	}
+	return table;
+}
+
+static WL_Object *object_table_get(ObjectTable *table, u32 id)
+{
+	u32 i = hash32(id) % table->cap;
+	return table->data[i];
+}
+
+static void object_table_put(ObjectTable *table, WL_Object *object)
+{
+	u32 i = hash32(object->id) % table->cap;
+	assert(table->data[i] == NULL);
+	table->data[i] = object;
+	table->len++;
+}
+
+// TODO: codegen
+
+typedef struct WL_Callback WL_Callback;
+typedef struct WL_Registry WL_Registry;
+
 static WL_Callback *wl_display_sync(WL_Display *wl_display, u32 new_id)
 {
-	u32 id = wl_display->id;
+	WL_Object *object = (WL_Object *)wl_display;
+
+	u32 id = object->id;
 	u32 size = sizeof(wl_msghdr) + sizeof(new_id);
 	u32 opcode = 0;
 
-	ring_buffer_push_word(&wl_display->out, id);
-	ring_buffer_push_word(&wl_display->out, (size << 16) | opcode);
-	ring_buffer_push_word(&wl_display->out, new_id);
+	ring_buffer_push_word(&object->display->out, id);
+	ring_buffer_push_word(&object->display->out, (size << 16) | opcode);
+	ring_buffer_push_word(&object->display->out, new_id);
 
 	// TODO: remove malloc
-	WL_Callback * wl_callback = malloc(sizeof(WL_Callback));
+	WL_Object *wl_callback = malloc(sizeof(WL_Object));
 	assert(wl_callback);
 	wl_callback->id = new_id;
-	return wl_callback;
+	wl_callback->display = wl_display;
+	object_table_put(&wl_display->objects, wl_callback);
+	return (WL_Callback *)wl_callback;
 }
 
 static WL_Registry *wl_display_get_registry(WL_Display *wl_display, u32 new_id)
 {
-	u32 id = wl_display->id;
+	WL_Object *object = (WL_Object *)wl_display;
+
+	u32 id = object->id;
 	u32 size = sizeof(wl_msghdr) + sizeof(new_id);
 	u32 opcode = 1;
 
-	ring_buffer_push_word(&wl_display->out, id);
-	ring_buffer_push_word(&wl_display->out, (size << 16) | opcode);
-	ring_buffer_push_word(&wl_display->out, new_id);
+	ring_buffer_push_word(&object->display->out, id);
+	ring_buffer_push_word(&object->display->out, (size << 16) | opcode);
+	ring_buffer_push_word(&object->display->out, new_id);
 
 	// TODO: remove malloc
-	WL_Registry *wl_registry = malloc(sizeof(WL_Registry));
+	WL_Object *wl_registry = malloc(sizeof(WL_Object));
 	assert(wl_registry);
 	wl_registry->id = new_id;
 	wl_registry->display = wl_display;
-	return wl_registry;
+	object_table_put(&wl_display->objects, wl_registry);
+	return (WL_Registry *)wl_registry;
 }
 
 static void *wl_registry_bind(WL_Registry *wl_registry, char *interface, u32 version, u32 name)
 {
+	WL_Object *object = (WL_Object *)wl_registry;
+	WL_Display *display = object->display;
+
 	u32 interface_len = strlen(interface) + 1;
 
-	u32 id = wl_registry->id;
+	u32 id = object->id;
 	u32 size = sizeof(wl_msghdr);
 	size += 4 + align_pow2(interface_len, 4);
 	size += sizeof(version);
 	size += sizeof(name);
 	u32 opcode = 0;
 
-	WL_Display *wl_display = wl_registry->display;
-	ring_buffer_push_word(&wl_display->out, id);
-	ring_buffer_push_word(&wl_display->out, (size << 16) | opcode);
-	ring_buffer_push_string(&wl_display->out, interface, interface_len);
-	ring_buffer_push_word(&wl_display->out, version);
-	ring_buffer_push_word(&wl_display->out, name);
+	ring_buffer_push_word(&display->out, id);
+	ring_buffer_push_word(&display->out, (size << 16) | opcode);
+	ring_buffer_push_string(&display->out, interface, interface_len);
+	ring_buffer_push_word(&display->out, version);
+	ring_buffer_push_word(&display->out, name);
 
 	// TODO: This could be one of many objects.
-	return NULL;
+	// TODO: remove malloc
+	WL_Object *new_object = malloc(sizeof(WL_Object));
+	assert(new_object);
+	new_object->id = id++;
+	new_object->display = display;
+	object_table_put(&display->objects, new_object);
+	return new_object;
 }
 
 static void flush_outgoing(WL_Display *wl_display)
@@ -209,7 +270,7 @@ static void receive_and_dispatch(WL_Display *wl_display)
 
 	ssize_t bytes_read = recvmsg(wl_display->fd, &msg, 0);
 	if (bytes_read < 0) {
-		perror("recvmsg peek");
+		perror("recvmsg");
 		exit(1);
 	}
 	wl_display->in.head += bytes_read;
@@ -245,6 +306,8 @@ static void receive_and_dispatch(WL_Display *wl_display)
 			printf("0x%08X ", *(u32 *)&buf[i]);
 		}
 		printf("\n");
+
+		// TODO: call event handler for object
 
 		if (buf != wl_display->in.data+read_idx) {
 			free(buf);
@@ -288,10 +351,13 @@ static WL_Display *wl_display_connect(void)
 	// TODO: remove malloc
 	WL_Display *wl_display = malloc(sizeof(WL_Display));
 	assert(wl_display);
-	wl_display->id = 1;
+	wl_display->object.id = 1;
+	wl_display->object.display = wl_display;
 	wl_display->fd = fd;
 	ring_buffer_init(&wl_display->in, send_ring, RINGSIZE);
 	ring_buffer_init(&wl_display->out, recv_ring, RINGSIZE);
+	wl_display->objects = object_table_new(128);
+	object_table_put(&wl_display->objects, (WL_Object *)wl_display);
 	return wl_display;
 }
 
