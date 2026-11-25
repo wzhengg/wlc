@@ -37,12 +37,26 @@ static u32 ring_buffer_len(RingBuffer *ring_buffer)
 	return len;
 }
 
+static u32 ring_buffer_read_index(RingBuffer *ring_buffer)
+{
+	u32 i = ring_buffer->tail & (ring_buffer->size - 1);
+	assert(i%4 == 0);
+	return i;
+}
+
+static u32 ring_buffer_write_index(RingBuffer *ring_buffer)
+{
+	u32 i = ring_buffer->head & (ring_buffer->size - 1);
+	assert(i%4 == 0);
+	return i;
+}
+
 static void ring_buffer_push_word(RingBuffer *ring_buffer, u32 word)
 {
 	assert(ring_buffer->size - ring_buffer_len(ring_buffer) >= 4);
-	u32 idx = ring_buffer->head & (ring_buffer->size - 1);
+	u32 idx = ring_buffer_write_index(ring_buffer);
 	assert(idx%4 == 0);
-	*(u32 *)&ring_buffer->data[idx] = word;
+	*(u32 *)(ring_buffer->data + idx) = word;
 	ring_buffer->head += 4;
 }
 
@@ -51,7 +65,7 @@ static void ring_buffer_push_string(RingBuffer *ring_buffer, char *s, u32 size)
 	ring_buffer_push_word(ring_buffer, size);
 	assert(ring_buffer->size - ring_buffer_len(ring_buffer) >= align_pow2(size, 4));
 
-	u32 idx = ring_buffer->head & (ring_buffer->size - 1);
+	u32 idx = ring_buffer_write_index(ring_buffer);
 
 	u32 remaining_len = ring_buffer->size - ring_buffer_len(ring_buffer);
 	u32 right_len = min(remaining_len, ring_buffer->size - idx);
@@ -64,7 +78,7 @@ static void ring_buffer_push_string(RingBuffer *ring_buffer, char *s, u32 size)
 	}
 
 	while (ring_buffer->head % 4) {
-		idx = ring_buffer->head & (ring_buffer->size - 1);
+		idx = ring_buffer_write_index(ring_buffer);
 		ring_buffer->data[idx] = 0;
 		ring_buffer->head += 1;
 	}
@@ -77,15 +91,38 @@ static u32 id = 2;
 typedef struct WL_Display WL_Display;
 typedef struct WL_Object WL_Object;
 
+static u32 message_read_u32(u8 **body, u16 *size)
+{
+	assert(*size >= sizeof(u32));
+	u32 x = *(u32 *)(*body);
+	*body += 4;
+	*size -= 4;
+	return x;
+}
+
+static char *message_read_string(u8 **body, u16 *size)
+{
+	u32 len = message_read_u32(body, size);
+	assert(*size >= len);
+	char *s = (char *)*body;
+	*body += align_pow2(len, 4);
+	*size -= align_pow2(len, 4);
+	return s;
+}
+
 typedef struct {
 	WL_Object **data;
 	u64 cap;
 	u64 len;
 } ObjectTable;
 
+typedef void (*wl_dispatcher)(WL_Object *, u16, u8 *, u16);
+
 struct WL_Object {
 	u32 id;
 	WL_Display *display;
+	wl_dispatcher dispatch;
+	void *listener;
 };
 
 struct WL_Display {
@@ -96,7 +133,79 @@ struct WL_Display {
 	ObjectTable objects;
 };
 
-typedef u64 wl_msghdr;
+typedef u64 wl_wireheader;
+
+struct wl_display_listener {
+	void (*error)(u32, u32, char *);
+	void (*delete_id)(u32);
+};
+
+struct wl_registry_listener {
+	void (*global)(u32, char *, u32);
+	void (*global_remove)(u32);
+};
+
+struct wl_callback_listener {
+	void (*done)(u32);
+};
+
+static void wl_display_dispatch(WL_Object *object, u16 opcode, u8 *body, u16 size)
+{
+	struct wl_display_listener *listener = object->listener;
+
+	switch (opcode) {
+	case 0: // error
+	{
+		u32 object_id = message_read_u32(&body, &size);
+		u32 code = message_read_u32(&body, &size);
+		char *message = message_read_string(&body, &size);
+		if (listener && listener->error)
+			listener->error(object_id, code, message);
+	} break;
+	case 1: // delete_id
+	{
+		u32 id = message_read_u32(&body, &size);
+		if (listener && listener->delete_id)
+			listener->delete_id(id);
+	} break;
+	}
+}
+
+static void wl_registry_dispatch(WL_Object *object, u16 opcode, u8 *body, u16 size)
+{
+	struct wl_registry_listener *listener = object->listener;
+
+	switch (opcode) {
+	case 0: // global
+	{
+		u32 name = message_read_u32(&body, &size);
+		char *interface = message_read_string(&body, &size);
+		u32 version = message_read_u32(&body, &size);
+		if (listener && listener->global)
+			listener->global(name, interface, version);
+	} break;
+	case 1: // global_remove
+	{
+		u32 name = message_read_u32(&body, &size);
+		if (listener && listener->global_remove)
+			listener->global_remove(name);
+	} break;
+	}
+}
+
+static void wl_callback_dispatch(WL_Object *object, u16 opcode, u8 *body, u16 size)
+{
+	struct wl_callback_listener *listener = object->listener;
+
+	switch (opcode) {
+	case 0: // done
+	{
+		u32 callback_data = message_read_u32(&body, &size);
+		if (listener && listener->done)
+			listener->done(callback_data);
+	} break;
+	}
+}
 
 // MurmurHash3
 static u32 hash32(u32 x)
@@ -141,12 +250,19 @@ static void object_table_put(ObjectTable *table, WL_Object *object)
 typedef struct WL_Callback WL_Callback;
 typedef struct WL_Registry WL_Registry;
 
+static void wl_registry_add_listener(WL_Registry *wl_registry, struct wl_registry_listener *wl_registry_listener)
+{
+	WL_Object *object = (WL_Object *)wl_registry;
+	assert(object->listener == NULL);
+	object->listener = wl_registry_listener;
+}
+
 static WL_Callback *wl_display_sync(WL_Display *wl_display, u32 new_id)
 {
 	WL_Object *object = (WL_Object *)wl_display;
 
 	u32 id = object->id;
-	u32 size = sizeof(wl_msghdr) + sizeof(new_id);
+	u32 size = sizeof(wl_wireheader) + sizeof(new_id);
 	u32 opcode = 0;
 
 	ring_buffer_push_word(&object->display->out, id);
@@ -158,6 +274,7 @@ static WL_Callback *wl_display_sync(WL_Display *wl_display, u32 new_id)
 	assert(wl_callback);
 	wl_callback->id = new_id;
 	wl_callback->display = wl_display;
+	wl_callback->dispatch = wl_callback_dispatch;
 	object_table_put(&wl_display->objects, wl_callback);
 	return (WL_Callback *)wl_callback;
 }
@@ -167,7 +284,7 @@ static WL_Registry *wl_display_get_registry(WL_Display *wl_display, u32 new_id)
 	WL_Object *object = (WL_Object *)wl_display;
 
 	u32 id = object->id;
-	u32 size = sizeof(wl_msghdr) + sizeof(new_id);
+	u32 size = sizeof(wl_wireheader) + sizeof(new_id);
 	u32 opcode = 1;
 
 	ring_buffer_push_word(&object->display->out, id);
@@ -179,6 +296,7 @@ static WL_Registry *wl_display_get_registry(WL_Display *wl_display, u32 new_id)
 	assert(wl_registry);
 	wl_registry->id = new_id;
 	wl_registry->display = wl_display;
+	wl_registry->dispatch = wl_registry_dispatch;
 	object_table_put(&wl_display->objects, wl_registry);
 	return (WL_Registry *)wl_registry;
 }
@@ -191,7 +309,7 @@ static void *wl_registry_bind(WL_Registry *wl_registry, char *interface, u32 ver
 	u32 interface_len = strlen(interface) + 1;
 
 	u32 id = object->id;
-	u32 size = sizeof(wl_msghdr);
+	u32 size = sizeof(wl_wireheader);
 	size += 4 + align_pow2(interface_len, 4);
 	size += sizeof(version);
 	size += sizeof(name);
@@ -212,6 +330,20 @@ static void *wl_registry_bind(WL_Registry *wl_registry, char *interface, u32 ver
 	object_table_put(&display->objects, new_object);
 	return new_object;
 }
+
+static void wl_registry_global(u32 name, char *interface, u32 version)
+{
+	printf("%u, %s, %u\n", name, interface, version);
+}
+
+static void wl_registry_global_remove(u32 name)
+{
+}
+
+static struct wl_registry_listener wl_registry_listener = {
+	.global = wl_registry_global,
+	.global_remove = wl_registry_global_remove
+};
 
 static void flush_outgoing(WL_Display *wl_display)
 {
@@ -263,8 +395,8 @@ static void receive_and_dispatch(WL_Display *wl_display)
 
 	u32 first_len = min(left, wl_display->in.size - wl_display->in.head);
 	struct iovec iovs[] = {
-		{.iov_base = &wl_display->in.data[write_idx], .iov_len = first_len},
-		{.iov_base = &wl_display->in.data[0],         .iov_len = left - first_len}
+		{.iov_base = wl_display->in.data + write_idx, .iov_len = first_len},
+		{.iov_base = wl_display->in.data + 0,         .iov_len = left - first_len}
 	};
 	struct msghdr msg = {.msg_iov = iovs, .msg_iovlen = 2};
 
@@ -280,12 +412,11 @@ static void receive_and_dispatch(WL_Display *wl_display)
 			break;
 		}
 
-		u32 read_idx = wl_display->in.tail & (wl_display->in.size - 1);
-		assert(read_idx%4 == 0);
+		u32 read_idx = ring_buffer_read_index(&wl_display->in);
 
 		u32 *word2 = (read_idx + 4 < wl_display->in.size) ?
-			(u32 *)&wl_display->in.data[read_idx+4] :
-			(u32 *)&wl_display->in.data[0];
+			(u32 *)(wl_display->in.data + read_idx + 4) :
+			(u32 *)(wl_display->in.data);
 		u32 msg_len = *word2 >> 16;
 		assert(msg_len >= 8 && msg_len%4 == 0);
 
@@ -293,7 +424,7 @@ static void receive_and_dispatch(WL_Display *wl_display)
 			break;
 		}
 
-		u8 *buf = &wl_display->in.data[read_idx];
+		u8 *buf = wl_display->in.data + read_idx;
 		if (wl_display->in.size - read_idx < msg_len) {
 			// TODO: remove malloc
 			buf = malloc(msg_len);
@@ -302,12 +433,14 @@ static void receive_and_dispatch(WL_Display *wl_display)
 			memcpy(buf+first_len, wl_display->in.data, msg_len-first_len);
 		}
 
-		for (u32 i = 0; i < msg_len; i += 4) {
-			printf("0x%08X ", *(u32 *)&buf[i]);
-		}
-		printf("\n");
-
 		// TODO: call event handler for object
+		u32 id = *(u32 *)buf;
+		u32 op = *(u32 *)(buf + 4) & 0xFFFF;
+		u32 n = *(u32 *)(buf + 4) >> 16;
+
+		WL_Object *object = object_table_get(&wl_display->objects, id);
+		assert(object);
+		object->dispatch(object, op, buf+8, n-8);
 
 		if (buf != wl_display->in.data+read_idx) {
 			free(buf);
@@ -353,6 +486,7 @@ static WL_Display *wl_display_connect(void)
 	assert(wl_display);
 	wl_display->object.id = 1;
 	wl_display->object.display = wl_display;
+	wl_display->object.dispatch = wl_display_dispatch;
 	wl_display->fd = fd;
 	ring_buffer_init(&wl_display->in, send_ring, RINGSIZE);
 	ring_buffer_init(&wl_display->out, recv_ring, RINGSIZE);
@@ -369,6 +503,7 @@ int main(void)
 	}
 
 	WL_Registry *wl_registry = wl_display_get_registry(wl_display, id++);
+	wl_registry_add_listener(wl_registry, &wl_registry_listener);
 	WL_Callback *wl_callback = wl_display_sync(wl_display, id++);
 	flush_outgoing(wl_display);
 
