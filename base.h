@@ -62,6 +62,8 @@ String8 str8(u8 *data, u64 size);
 
 b32 str8_eq(String8 a, String8 b);
 
+String8 str8_unquote(String8 s);
+
 Codepoint decode_utf8(u8 *str, u64 max_size);
 
 typedef struct {

@@ -19,6 +19,15 @@ b32 str8_eq(String8 a, String8 b)
 	return a.size == 0 || memcmp(a.data, b.data, a.size) == 0;
 }
 
+String8 str8_unquote(String8 s)
+{
+	if (s.size >= 2 && (s.data[0] == '"' || s.data[0] == '\'') && s.data[0] == s.data[s.size-1]) {
+		s.data += 1;
+		s.size -= 2;
+	}
+	return s;
+}
+
 Codepoint decode_utf8(u8 *str, u64 max_size)
 {
 	Codepoint point = {

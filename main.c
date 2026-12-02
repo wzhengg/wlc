@@ -391,7 +391,7 @@ static void receive_and_dispatch(WL_Display *wl_display)
 	u32 len = ring_buffer_len(&wl_display->in);
 	u32 left = wl_display->in.size - len;
 
-	u32 write_idx = wl_display->in.head & (wl_display->in.size - 1);
+	u32 write_idx = ring_buffer_write_index(&wl_display->in);
 
 	u32 first_len = min(left, wl_display->in.size - wl_display->in.head);
 	struct iovec iovs[] = {
@@ -433,7 +433,6 @@ static void receive_and_dispatch(WL_Display *wl_display)
 			memcpy(buf+first_len, wl_display->in.data, msg_len-first_len);
 		}
 
-		// TODO: call event handler for object
 		u32 id = *(u32 *)buf;
 		u32 op = *(u32 *)(buf + 4) & 0xFFFF;
 		u32 n = *(u32 *)(buf + 4) >> 16;

@@ -91,7 +91,6 @@ static Attributes attrs_new(Arena *arena, u64 len)
 	return attrs;
 }
 
-// TODO: Is this hash function good enough?
 static u64 hash(String8 s)
 {
 	u64 hash = 5381;
@@ -199,6 +198,7 @@ static Token lexer_consume_name_token(Lexer *l, u32 pos_start)
 	return token_new(TOKEN_NAME, l->buf+pos_start, l->pos-pos_start);
 }
 
+// Assume start delimiter has already been consumed.
 static Token lexer_consume_attr_value(Lexer *l, u32 start, u8 delim)
 {
 	while (!lexer_eof(l)) {
@@ -481,6 +481,74 @@ static void treewalk(Element *e, s32 lvl)
 	printf("</%.*s>\n", (int)e->name.size, e->name.data);
 }
 
+static void generate_event_listeners(Element *interface)
+{
+	Element *e;
+	Attribute *attr;
+
+	attr = attrs_get(interface->attrs, str8_lit("name"));
+	String8 interface_name = str8_unquote(attr->value);
+
+	fprintf(stdout, "struct %.*s_listener {\n",
+			(int)interface_name.size, interface_name.data);
+
+	for (e = interface->children.head; e; e = e->next) {
+		if (str8_eq(e->name, str8_lit("event"))) {
+			attr = attrs_get(e->attrs, str8_lit("name"));
+			String8 event_name = str8_unquote(attr->value);
+			fprintf(stdout, "\tvoid (*%.*s)(",
+					(int)event_name.size, event_name.data);
+
+			int arg_count = 0;
+			for (Element *ee = e->children.head; ee; ee = ee->next) {
+				if (str8_eq(ee->name, str8_lit("arg"))) {
+					arg_count++;
+				}
+			}
+
+			for (Element *ee = e->children.head; ee; ee = ee->next) {
+				if (str8_eq(ee->name, str8_lit("arg"))) {
+					attr = attrs_get(ee->attrs, str8_lit("type"));
+					String8 type = str8_unquote(attr->value);
+					fprintf(stdout, "%.*s ", (int)type.size, type.data);
+
+					attr = attrs_get(ee->attrs, str8_lit("name"));
+					String8 arg_name = str8_unquote(attr->value);
+					fprintf(stdout, "%.*s", (int)arg_name.size, arg_name.data);
+
+					if (--arg_count) {
+						fprintf(stdout, ", ");
+					}
+				}
+			}
+
+			fprintf(stdout, ");\n");
+		}
+	}
+
+	fprintf(stdout, "};\n");
+}
+
+static void generate_header(Element *root)
+{
+	Element *e;
+	for (e = root->children.head; e; e = e->next) {
+		if (str8_eq(e->name, str8_lit("interface"))) {
+			Attribute *attr = attrs_get(e->attrs, str8_lit("name"));
+			String8 value = str8_unquote(attr->value);
+			fprintf(stdout, "struct %.*s;\n", (int)value.size, value.data);
+		}
+	}
+
+	fprintf(stdout, "\n");
+
+	for (e = root->children.head; e; e = e->next) {
+		if (str8_eq(e->name, str8_lit("interface"))) {
+			generate_event_listeners(e);
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	u64 memsize = MiB(4);
@@ -506,6 +574,9 @@ int main(int argc, char **argv)
 
 	Element *root = parser_parse(&parser, &arena);
 	treewalk(root, 0);
+
+	printf("\n");
+	generate_header(root);
 
 	munmap(mem, memsize);
 
