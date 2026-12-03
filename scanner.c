@@ -3,6 +3,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -80,6 +81,15 @@ struct Element {
 			(tail) = (node); \
 		} \
 	} while (0)
+
+static void fatalf(const char *restrict fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	vfprintf(stderr, fmt, args);
+	va_end(args);
+	exit(1);
+}
 
 static uint64_t hash(String8 s)
 {
@@ -300,12 +310,6 @@ static String8 lexer_consume_chardata(Lexer *l, uint32_t start)
 	return str8(l->buf+start, l->pos-start);
 }
 
-#define fatal(msg) \
-	do { \
-		write(STDERR_FILENO, (msg), sizeof(msg)-1); \
-		exit(1); \
-	} while (0)
-
 // Assumes '<' has already been consumed.
 static Element *parser_parse_element(Parser *p, Arena *arena)
 {
@@ -384,64 +388,64 @@ static Element *parser_parse(Parser *p, Arena *arena)
 
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_LTQ) {
-		fatal("expected '<?'\n");
+		fatalf("expected '<?'\n");
 	}
 
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_NAME || !str8_eq(token.str, str8_lit("xml"))) {
-		fatal("expected 'xml'\n");
+		fatalf("expected 'xml'\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_NAME || !str8_eq(token.str, str8_lit("version"))) {
-		fatal("expected 'version'\n");
+		fatalf("expected 'version'\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_EQ) {
-		fatal("expected '='\n");
+		fatalf("expected '='\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_ATTRVAL || !str8_eq(token.str, str8_lit("\"1.0\""))) {
-		fatal("expected \"1.0\"\n");
+		fatalf("expected \"1.0\"\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_NAME || !str8_eq(token.str, str8_lit("encoding"))) {
-		fatal("expected 'encoding'\n");
+		fatalf("expected 'encoding'\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_EQ) {
-		fatal("expected '='\n");
+		fatalf("expected '='\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_ATTRVAL || !str8_eq(token.str, str8_lit("\"UTF-8\""))) {
-		fatal("expected \"UTF-8\"\n");
+		fatalf("expected \"UTF-8\"\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_QGT) {
-		fatal("expected '?>'\n");
+		fatalf("expected '?>'\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
 	if (token.type != TOKEN_LT) {
-		fatal("expected '<'\n");
+		fatalf("expected '<'\n");
 	}
 	Element *root = parser_parse_element(p, arena);
 	if (!root) {
-		fatal("expected root element\n");
+		fatalf("expected root element\n");
 	}
 
 	return root;
@@ -488,7 +492,7 @@ static void generate_event_listeners(Element *interface)
 		if (str8_eq(e->name, str8_lit("event"))) {
 			val = upsert(&e->attrs, str8_lit("name"), 0);
 			String8 event_name = str8_unquote(*val);
-			fprintf(stdout, "\tvoid (*%.*s)(", STR_ARGS(event_name));
+			fprintf(stdout, "\tvoid (*"STR_FMT")(", STR_ARGS(event_name));
 
 			int arg_count = 0;
 			for (Element *ee = e->children.head; ee; ee = ee->next) {
@@ -520,6 +524,51 @@ static void generate_event_listeners(Element *interface)
 	fprintf(stdout, "};\n");
 }
 
+static void generate_event_dispatch_functions(Element *interface)
+{
+	String8 *interface_name = upsert(&interface->attrs, str8_lit("name"), 0);
+	*interface_name = str8_unquote(*interface_name);
+
+	fprintf(stdout, "void wl_"STR_FMT"_dispatch(struct wl_object *object, uint16_t opcode, uint_8_t *body, uint16_t size)\n"
+			"{\n", STR_ARGS(*interface_name));
+
+	fprintf(stdout, "\tstruct wl_"STR_FMT"_listener *listener = object->listener;\n",
+			STR_ARGS(interface->name));
+	fprintf(stdout, "\n");
+	fprintf(stdout, "\tswitch (opcode) {\n");
+
+	int op = 0;
+	for (Element *e = interface->children.head; e; e = e->next) {
+		if (str8_eq(e->name, str8_lit("event"))) {
+			String8 *event_name = upsert(&e->attrs, str8_lit("name"), 0);
+			*event_name = str8_unquote(*event_name);
+			fprintf(stdout, "\tcase %d: // "STR_FMT"\n", op++, STR_ARGS(*event_name));
+			fprintf(stdout, "\t{\n");
+
+			for (Element *a = e->children.head; a; a = a->next) {
+				if (str8_eq(a->name, str8_lit("arg"))) {
+					String8 *arg_type = upsert(&a->attrs, str8_lit("type"), 0);
+					*arg_type = str8_unquote(*arg_type);
+					String8 *arg_name = upsert(&a->attrs, str8_lit("name"), 0);
+					*arg_name = str8_unquote(*arg_name);
+					fprintf(stdout, "\t\t"STR_FMT" "STR_FMT";\n",
+							STR_ARGS(*arg_type), STR_ARGS(*arg_name));
+				}
+			}
+
+			fprintf(stdout, "\t\tif (listener && listener->"STR_FMT")\n"
+					"\t\t\tlistener->"STR_FMT"(object_id, code, message);\n",
+					STR_ARGS(*event_name), STR_ARGS(*event_name));
+
+			fprintf(stdout, "\t} break;\n");
+		}
+	}
+
+	fprintf(stdout, "\t}\n");
+
+	fprintf(stdout, "}\n");
+}
+
 static void generate_header(Element *root)
 {
 	Element *e;
@@ -538,6 +587,12 @@ static void generate_header(Element *root)
 			generate_event_listeners(e);
 		}
 	}
+
+	for (e = root->children.head; e; e = e->next) {
+		if (str8_eq(e->name, str8_lit("interface"))) {
+			generate_event_dispatch_functions(e);
+		}
+	}
 }
 
 int main(int argc, char **argv)
@@ -545,7 +600,7 @@ int main(int argc, char **argv)
 	uint64_t memsize = MiB(4);
 	void *mem = mmap(0, memsize, PROT_READ|PROT_WRITE, MAP_ANONYMOUS|MAP_PRIVATE, -1, 0);
 	if (mem == MAP_FAILED) {
-		fatal("scanner: mmap failed\n");
+		fatalf("scanner: mmap failed\n");
 	}
 
 	Arena arena;
@@ -557,7 +612,7 @@ int main(int argc, char **argv)
 	ssize_t n = read(STDIN_FILENO, buf, bufsize);
 	if (n < 0) {
 		munmap(mem, memsize);
-		fatal("scanner: read failed\n");
+		fatalf("scanner: read failed\n");
 	}
 
 	Parser parser;
