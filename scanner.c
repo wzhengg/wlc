@@ -1,11 +1,11 @@
-#include "base.h"
-
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <stdarg.h>
-#include <stdlib.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 // TODO: Improve error-handling situation.
 // TODO: Keep track of line and column number in lexer.
@@ -13,9 +13,142 @@
 // TODO: Handle comments.
 // TODO: Validate with DTD?
 
+#define assert(c) \
+	do { \
+		if (!(c)) { \
+			*(int *)0 = 0; \
+		} \
+	} while (0)
+
+#define between(v, a, b) ((a) <= (v) && (v) <= (b))
+
+#define KiB(n) ((n) << 10)
+#define MiB(n) ((n) << 20)
+#define GiB(n) ((n) << 30)
+
+static void fatalf(const char *restrict fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	vfprintf(stderr, fmt, args);
+	va_end(args);
+	exit(1);
+}
+
+typedef struct {
+	uint8_t *buf;
+	uint64_t len;
+	uint64_t off;
+} Arena;
+
+void arena_init(Arena *arena, uint8_t *buf, uint64_t len)
+{
+	arena->buf = buf;
+	arena->len = len;
+	arena->off = 0;
+}
+
+void *arena_alloc_align(Arena *arena, uint64_t size, uint64_t align)
+{
+	// assert(align != 0 && (align & (align-1)) == 0);
+
+	uintptr_t base = (uintptr_t)arena->buf;
+	uintptr_t ptr = base + (uintptr_t)arena->off;
+	ptr = (ptr + align - 1) & ~(align - 1);
+
+	if (ptr + size > base + arena->len)
+		fatalf("out of memory\n");
+
+	arena->off = ptr - base + size;
+	memset((void *)ptr, 0, size);
+	return (void *)ptr;
+}
+
+#define arena_alloc(arena, n, T) (T *)arena_alloc_align(arena, (n)*sizeof(T), __alignof__(T))
+
+typedef struct {
+	uint8_t *data;
+	uint64_t size;
+} String;
+
+static String string(uint8_t *data, uint64_t size)
+{
+	return (String){.data = data, .size = size};
+}
+
+static int str_eq(String a, String b)
+{
+	if (a.size != b.size)
+		return 0;
+	return a.size == 0 || memcmp(a.data, b.data, a.size) == 0;
+}
+
+static String str_unquote(String s)
+{
+	if (s.size >= 2 && (s.data[0] == '"' || s.data[0] == '\'') && s.data[0] == s.data[s.size-1]) {
+		s.data += 1;
+		s.size -= 2;
+	}
+	return s;
+}
+
 #define STR_FMT     "%.*s"
 #define STR_ARGS(s) (int)(s).size, (s).data
-#define STR_LIT(s)  ((String8){.data = (s), .size = sizeof(s)-1})
+// TODO: Remove cast?
+#define STR_LIT(s)  string((uint8_t *)(s), sizeof(s)-1)
+
+typedef struct {
+	uint32_t value;
+	uint32_t size;
+} Codepoint;
+
+static uint8_t utf8_class[] = {
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 3, 3, 4, 5
+};
+
+Codepoint decode_utf8(uint8_t *str, uint64_t max_size)
+{
+	Codepoint point = {
+		.value = ~(uint32_t)0,
+		.size = 1
+	};
+
+	uint8_t size = utf8_class[str[0] >> 3];
+
+	switch (size) {
+	case 1:
+		point.value = str[0];
+		point.size = size;
+		break;
+	case 2:
+		if (size <= max_size && utf8_class[str[1] >> 3] == 0) {
+			point.value = (str[0] & 0x1f) << 6;
+			point.value |= str[1] & 0x3f;
+			point.size = size;
+		}
+		break;
+	case 3:
+		if (size <= max_size && utf8_class[str[1] >> 3] == 0 && utf8_class[str[2] >> 3] == 0) {
+			point.value = (str[0] & 0xf) << 12;
+			point.value |= (str[1] & 0x3f) << 6;
+			point.value |= str[2] & 0x3f;
+			point.size = size;
+		}
+		break;
+	case 4:
+		if (size <= max_size && utf8_class[str[1] >> 3] == 0 && utf8_class[str[2] >> 3] == 0 && utf8_class[str[3] >> 3] == 0) {
+			point.value = (str[0] & 0x7) << 18;
+			point.value |= (str[1] & 0x3f) << 12;
+			point.value |= (str[2] & 0x3f) << 6;
+			point.value |= str[3] & 0x3f;
+			point.size = size;
+		}
+		break;
+	}
+
+	return point;
+}
 
 typedef enum {
 	TOKEN_ERR,
@@ -38,7 +171,7 @@ typedef enum {
 
 typedef struct {
 	TokenType type;
-	String8   str;
+	String   str;
 } Token;
 
 typedef struct {
@@ -54,8 +187,8 @@ typedef struct {
 typedef struct Attr Attr;
 struct Attr {
 	Attr *child[4];
-	String8 key;
-	String8 val;
+	String key;
+	String val;
 };
 
 typedef struct Element Element;
@@ -65,7 +198,7 @@ typedef struct {
 } ElementList;
 
 struct Element {
-	String8 name;
+	String name;
 	Attr *attrs;
 
 	ElementList children;
@@ -82,16 +215,7 @@ struct Element {
 		} \
 	} while (0)
 
-static void fatalf(const char *restrict fmt, ...)
-{
-	va_list args;
-	va_start(args, fmt);
-	vfprintf(stderr, fmt, args);
-	va_end(args);
-	exit(1);
-}
-
-static uint64_t hash(String8 s)
+static uint64_t hash(String s)
 {
 	uint64_t h = 0x100;
 	for (uint64_t i = 0; i < s.size; ++i) {
@@ -104,10 +228,10 @@ static uint64_t hash(String8 s)
 // Taken from https://nullprogram.com/blog/2023/09/30/
 // I like this hashmap implementation because maps are
 // short-lived and deleting keys is not a requirement.
-static String8 *upsert(Attr **a, String8 key, Arena *arena)
+static String *upsert(Attr **a, String key, Arena *arena)
 {
 	for (uint64_t h = hash(key); *a; h <<= 2) {
-		if (str8_eq(key, (*a)->key))
+		if (str_eq(key, (*a)->key))
 			return &(*a)->val;
 		a = &(*a)->child[h>>62];
 	}
@@ -157,7 +281,7 @@ static inline int is_name_char(Codepoint p)
 
 static inline Token token_new(TokenType type, uint8_t *str, uint64_t size)
 {
-	String8 lit = {.data=str, .size=size};
+	String lit = {.data=str, .size=size};
 	Token token = {.type=type, .str=lit};
 	return token;
 }
@@ -211,7 +335,7 @@ static Token lexer_consume_attr_value(Lexer *l, uint32_t start, uint8_t delim)
 			break;
 	}
 
-	String8 lit = str8(l->buf+start, l->pos-start);
+	String lit = string(l->buf+start, l->pos-start);
 	if (lit.size >= 2 && lit.data[lit.size-1] == delim)
 		return token_new(TOKEN_ATTRVAL, l->buf+start, l->pos-start);
 
@@ -296,7 +420,7 @@ static Token lexer_consume_token(Lexer *l)
 }
 
 // All text that is not markup is character data.
-static String8 lexer_consume_chardata(Lexer *l, uint32_t start)
+static String lexer_consume_chardata(Lexer *l, uint32_t start)
 {
 	// TODO: Handle CDATA close delimiter.
 
@@ -307,7 +431,7 @@ static String8 lexer_consume_chardata(Lexer *l, uint32_t start)
 		lexer_consume_char(l);
 	}
 
-	return str8(l->buf+start, l->pos-start);
+	return string(l->buf+start, l->pos-start);
 }
 
 // Assumes '<' has already been consumed.
@@ -330,7 +454,7 @@ static Element *parser_parse_element(Parser *p, Arena *arena)
 			break;
 		}
 
-		String8 name = token.str;
+		String name = token.str;
 
 		lexer_skip_whitespace(&p->lexer);
 		token = lexer_consume_token(&p->lexer);
@@ -340,7 +464,7 @@ static Element *parser_parse_element(Parser *p, Arena *arena)
 		token = lexer_consume_token(&p->lexer);
 		assert(token.type == TOKEN_ATTRVAL);
 
-		String8 value = token.str;
+		String value = token.str;
 
 		*upsert(&elem->attrs, name, arena) = value;
 	};
@@ -372,7 +496,7 @@ static Element *parser_parse_element(Parser *p, Arena *arena)
 			// TODO: Handle other non character data.
 		};
 		token = lexer_consume_token(&p->lexer);
-		assert(token.type == TOKEN_NAME && str8_eq(token.str, elem->name));
+		assert(token.type == TOKEN_NAME && str_eq(token.str, elem->name));
 		lexer_skip_whitespace(&p->lexer);
 		token = lexer_consume_token(&p->lexer);
 		assert(token.type == TOKEN_GT);
@@ -392,13 +516,13 @@ static Element *parser_parse(Parser *p, Arena *arena)
 	}
 
 	token = lexer_consume_token(&p->lexer);
-	if (token.type != TOKEN_NAME || !str8_eq(token.str, str8_lit("xml"))) {
+	if (token.type != TOKEN_NAME || !str_eq(token.str, STR_LIT("xml"))) {
 		fatalf("expected 'xml'\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
-	if (token.type != TOKEN_NAME || !str8_eq(token.str, str8_lit("version"))) {
+	if (token.type != TOKEN_NAME || !str_eq(token.str, STR_LIT("version"))) {
 		fatalf("expected 'version'\n");
 	}
 
@@ -410,13 +534,13 @@ static Element *parser_parse(Parser *p, Arena *arena)
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
-	if (token.type != TOKEN_ATTRVAL || !str8_eq(token.str, str8_lit("\"1.0\""))) {
+	if (token.type != TOKEN_ATTRVAL || !str_eq(token.str, STR_LIT("\"1.0\""))) {
 		fatalf("expected \"1.0\"\n");
 	}
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
-	if (token.type != TOKEN_NAME || !str8_eq(token.str, str8_lit("encoding"))) {
+	if (token.type != TOKEN_NAME || !str_eq(token.str, STR_LIT("encoding"))) {
 		fatalf("expected 'encoding'\n");
 	}
 
@@ -428,7 +552,7 @@ static Element *parser_parse(Parser *p, Arena *arena)
 
 	lexer_skip_whitespace(&p->lexer);
 	token = lexer_consume_token(&p->lexer);
-	if (token.type != TOKEN_ATTRVAL || !str8_eq(token.str, str8_lit("\"UTF-8\""))) {
+	if (token.type != TOKEN_ATTRVAL || !str_eq(token.str, STR_LIT("\"UTF-8\""))) {
 		fatalf("expected \"UTF-8\"\n");
 	}
 
@@ -481,34 +605,34 @@ static void treewalk(Element *e, s32 lvl)
 static void generate_event_listeners(Element *interface)
 {
 	Element *e;
-	String8 *val;
+	String *val;
 
-	val = upsert(&interface->attrs, str8_lit("name"), 0);
-	String8 interface_name = str8_unquote(*val);
+	val = upsert(&interface->attrs, STR_LIT("name"), 0);
+	String interface_name = str_unquote(*val);
 
 	fprintf(stdout, "struct %.*s_listener {\n", STR_ARGS(interface_name));
 
 	for (e = interface->children.head; e; e = e->next) {
-		if (str8_eq(e->name, str8_lit("event"))) {
-			val = upsert(&e->attrs, str8_lit("name"), 0);
-			String8 event_name = str8_unquote(*val);
+		if (str_eq(e->name, STR_LIT("event"))) {
+			val = upsert(&e->attrs, STR_LIT("name"), 0);
+			String event_name = str_unquote(*val);
 			fprintf(stdout, "\tvoid (*"STR_FMT")(", STR_ARGS(event_name));
 
 			int arg_count = 0;
 			for (Element *ee = e->children.head; ee; ee = ee->next) {
-				if (str8_eq(ee->name, str8_lit("arg"))) {
+				if (str_eq(ee->name, STR_LIT("arg"))) {
 					arg_count++;
 				}
 			}
 
 			for (Element *ee = e->children.head; ee; ee = ee->next) {
-				if (str8_eq(ee->name, str8_lit("arg"))) {
-					val = upsert(&ee->attrs, str8_lit("type"), 0);
-					String8 arg_type = str8_unquote(*val);
+				if (str_eq(ee->name, STR_LIT("arg"))) {
+					val = upsert(&ee->attrs, STR_LIT("type"), 0);
+					String arg_type = str_unquote(*val);
 					fprintf(stdout, "%.*s ", STR_ARGS(arg_type));
 
-					val = upsert(&ee->attrs, str8_lit("name"), 0);
-					String8 arg_name = str8_unquote(*val);
+					val = upsert(&ee->attrs, STR_LIT("name"), 0);
+					String arg_name = str_unquote(*val);
 					fprintf(stdout, "%.*s", STR_ARGS(arg_name));
 
 					if (--arg_count) {
@@ -526,8 +650,8 @@ static void generate_event_listeners(Element *interface)
 
 static void generate_event_dispatch_functions(Element *interface)
 {
-	String8 *interface_name = upsert(&interface->attrs, str8_lit("name"), 0);
-	*interface_name = str8_unquote(*interface_name);
+	String *interface_name = upsert(&interface->attrs, STR_LIT("name"), 0);
+	*interface_name = str_unquote(*interface_name);
 
 	fprintf(stdout, "void wl_"STR_FMT"_dispatch(struct wl_object *object, uint16_t opcode, uint_8_t *body, uint16_t size)\n"
 			"{\n", STR_ARGS(*interface_name));
@@ -539,18 +663,18 @@ static void generate_event_dispatch_functions(Element *interface)
 
 	int op = 0;
 	for (Element *e = interface->children.head; e; e = e->next) {
-		if (str8_eq(e->name, str8_lit("event"))) {
-			String8 *event_name = upsert(&e->attrs, str8_lit("name"), 0);
-			*event_name = str8_unquote(*event_name);
+		if (str_eq(e->name, STR_LIT("event"))) {
+			String *event_name = upsert(&e->attrs, STR_LIT("name"), 0);
+			*event_name = str_unquote(*event_name);
 			fprintf(stdout, "\tcase %d: // "STR_FMT"\n", op++, STR_ARGS(*event_name));
 			fprintf(stdout, "\t{\n");
 
 			for (Element *a = e->children.head; a; a = a->next) {
-				if (str8_eq(a->name, str8_lit("arg"))) {
-					String8 *arg_type = upsert(&a->attrs, str8_lit("type"), 0);
-					*arg_type = str8_unquote(*arg_type);
-					String8 *arg_name = upsert(&a->attrs, str8_lit("name"), 0);
-					*arg_name = str8_unquote(*arg_name);
+				if (str_eq(a->name, STR_LIT("arg"))) {
+					String *arg_type = upsert(&a->attrs, STR_LIT("type"), 0);
+					*arg_type = str_unquote(*arg_type);
+					String *arg_name = upsert(&a->attrs, STR_LIT("name"), 0);
+					*arg_name = str_unquote(*arg_name);
 					fprintf(stdout, "\t\t"STR_FMT" "STR_FMT";\n",
 							STR_ARGS(*arg_type), STR_ARGS(*arg_name));
 				}
@@ -565,7 +689,6 @@ static void generate_event_dispatch_functions(Element *interface)
 	}
 
 	fprintf(stdout, "\t}\n");
-
 	fprintf(stdout, "}\n");
 }
 
@@ -573,9 +696,9 @@ static void generate_header(Element *root)
 {
 	Element *e;
 	for (e = root->children.head; e; e = e->next) {
-		if (str8_eq(e->name, str8_lit("interface"))) {
-			String8 *attr = upsert(&e->attrs, str8_lit("name"), 0);
-			String8 value = str8_unquote(*attr);
+		if (str_eq(e->name, STR_LIT("interface"))) {
+			String *attr = upsert(&e->attrs, STR_LIT("name"), 0);
+			String value = str_unquote(*attr);
 			fprintf(stdout, "struct %.*s;\n", STR_ARGS(value));
 		}
 	}
@@ -583,13 +706,13 @@ static void generate_header(Element *root)
 	fprintf(stdout, "\n");
 
 	for (e = root->children.head; e; e = e->next) {
-		if (str8_eq(e->name, str8_lit("interface"))) {
+		if (str_eq(e->name, STR_LIT("interface"))) {
 			generate_event_listeners(e);
 		}
 	}
 
 	for (e = root->children.head; e; e = e->next) {
-		if (str8_eq(e->name, str8_lit("interface"))) {
+		if (str_eq(e->name, STR_LIT("interface"))) {
 			generate_event_dispatch_functions(e);
 		}
 	}
