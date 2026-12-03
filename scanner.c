@@ -12,9 +12,12 @@
 // TODO: Handle comments.
 // TODO: Validate with DTD?
 
-typedef u64 TokenType;
-enum {
-	TOKEN_INVALID,
+#define STR_FMT     "%.*s"
+#define STR_ARGS(s) (int)(s).size, (s).data
+#define STR_LIT(s)  ((String8){.data = (s), .size = sizeof(s)-1})
+
+typedef enum {
+	TOKEN_ERR,
 	TOKEN_EQ,      // =
 	TOKEN_LT,      // <
 	TOKEN_GT,      // >
@@ -30,7 +33,7 @@ enum {
 	TOKEN_NAME,
 	TOKEN_ATTRVAL,
 	TOKEN_EOF,
-};
+} TokenType;
 
 typedef struct {
 	TokenType type;
@@ -38,36 +41,31 @@ typedef struct {
 } Token;
 
 typedef struct {
-	u8 *buf;
-	u32 buf_len;
-	u32 pos;
+	uint8_t *buf;
+	uint32_t buf_len;
+	uint32_t pos;
 } Lexer;
 
 typedef struct {
 	Lexer lexer;
 } Parser;
 
-typedef struct {
-	String8 name;
-	String8 value;
-} Attribute;
-
-// string-to-string map
-typedef struct {
-	Attribute *arr;
-	u64 len;
-} Attributes;
+typedef struct Attr Attr;
+struct Attr {
+	Attr *child[4];
+	String8 key;
+	String8 val;
+};
 
 typedef struct Element Element;
-
 typedef struct {
 	Element *head;
 	Element *tail;
 } ElementList;
 
 struct Element {
-	String8    name;
-	Attributes attrs;
+	String8 name;
+	Attr *attrs;
 
 	ElementList children;
 	Element *next;
@@ -83,59 +81,53 @@ struct Element {
 		} \
 	} while (0)
 
-static Attributes attrs_new(Arena *arena, u64 len)
+static uint64_t hash(String8 s)
 {
-	Attributes attrs;
-	attrs.arr = arena_alloc(arena, len, Attribute);
-	attrs.len = len;
-	return attrs;
+	uint64_t h = 0x100;
+	for (uint64_t i = 0; i < s.size; ++i) {
+		h ^= s.data[i];
+		h *= 1111111111111111111u;
+	}
+	return h;
 }
 
-static u64 hash(String8 s)
+// Taken from https://nullprogram.com/blog/2023/09/30/
+// I like this hashmap implementation because maps are
+// short-lived and deleting keys is not a requirement.
+static String8 *upsert(Attr **a, String8 key, Arena *arena)
 {
-	u64 hash = 5381;
-	for (u64 i = 0; i < s.size; ++i)
-		hash = hash*33 ^ s.data[i];
-	return hash;
+	for (uint64_t h = hash(key); *a; h <<= 2) {
+		if (str8_eq(key, (*a)->key))
+			return &(*a)->val;
+		a = &(*a)->child[h>>62];
+	}
+	if (!arena)
+		return 0;
+	*a = arena_alloc(arena, 1, Attr);
+	(*a)->key = key;
+	return &(*a)->val;
 }
 
-static Attribute *attrs_get(Attributes attrs, String8 name)
+static inline int is_legal_char(Codepoint p)
 {
-	u64 i = hash(name) % attrs.len;
-	return attrs.arr + i;
-}
-
-static void attrs_set(Attributes attrs, String8 name, String8 value)
-{
-	Attribute *attr = attrs_get(attrs, name);
-
-	// TODO: collisions and resizing
-	assert(attr->name.data == 0);
-
-	attr->name = name;
-	attr->value = value;
-}
-
-static inline b32 is_legal_char(Codepoint p)
-{
-	u32 v = p.value;
+	uint32_t v = p.value;
 	return v == '\t' || v == '\n' || v == '\r' ||
 		between(v, 0x20, 0xD7FF) || between(v, 0xE000, 0xFFFD) || between(v, 0x10000, 0x10FFFF);
 }
 
-static inline b32 is_whitespace(Codepoint p)
+static inline int is_whitespace(Codepoint p)
 {
 	return p.value == ' ' || p.value == '\t' || p.value == '\r' || p.value == '\n';
 }
 
-static inline b32 is_digit(Codepoint p)
+static inline int is_digit(Codepoint p)
 {
 	return between(p.value, '0', '9');
 }
 
-static inline b32 is_name_start_char(Codepoint p)
+static inline int is_name_start_char(Codepoint p)
 {
-	u32 v = p.value;
+	uint32_t v = p.value;
 	return v == ':' || v == '_' ||
 		between(v, 'A', 'Z') || between(v, 'a', 'z') ||
 		between(v, 0xC0, 0xD6) || between(v, 0xD8, 0xF6) ||
@@ -146,28 +138,28 @@ static inline b32 is_name_start_char(Codepoint p)
 		between(v, 0xFDF0, 0xFFFD) || between(v, 0x10000, 0xEFFFF);
 }
 
-static inline b32 is_name_char(Codepoint p)
+static inline int is_name_char(Codepoint p)
 {
-	u32 v = p.value;
+	uint32_t v = p.value;
 	return is_name_start_char(p) || is_digit(p) || v == '-' || v == '.' ||
 		v == 0xB7 || between(v, 0x300, 0x36F) || between(v, 0x203F, 0x2040);
 }
 
-static inline Token token_new(TokenType type, u8 *str, u64 size)
+static inline Token token_new(TokenType type, uint8_t *str, uint64_t size)
 {
 	String8 lit = {.data=str, .size=size};
 	Token token = {.type=type, .str=lit};
 	return token;
 }
 
-static void lexer_init(Lexer *l, u8 *buf, u32 len)
+static void lexer_init(Lexer *l, uint8_t *buf, uint32_t len)
 {
 	l->buf = buf;
 	l->buf_len = len;
 	l->pos = 0;
 }
 
-static b32 lexer_eof(Lexer *l)
+static int lexer_eof(Lexer *l)
 {
 	return l->pos >= l->buf_len;
 }
@@ -186,7 +178,7 @@ static Codepoint lexer_consume_char(Lexer *l)
 }
 
 // Assume name start char has been consumed.
-static Token lexer_consume_name_token(Lexer *l, u32 pos_start)
+static Token lexer_consume_name_token(Lexer *l, uint32_t pos_start)
 {
 	while (!lexer_eof(l)) {
 		Codepoint next = lexer_peek_char(l);
@@ -199,12 +191,12 @@ static Token lexer_consume_name_token(Lexer *l, u32 pos_start)
 }
 
 // Assume start delimiter has already been consumed.
-static Token lexer_consume_attr_value(Lexer *l, u32 start, u8 delim)
+static Token lexer_consume_attr_value(Lexer *l, uint32_t start, uint8_t delim)
 {
 	while (!lexer_eof(l)) {
 		Codepoint next = lexer_peek_char(l);
 		if (!is_legal_char(next) || next.value == '<' || next.value == '&')
-			return token_new(TOKEN_INVALID, 0, 0);
+			return token_new(TOKEN_ERR, 0, 0);
 		if (lexer_consume_char(l).value == delim)
 			break;
 	}
@@ -213,7 +205,7 @@ static Token lexer_consume_attr_value(Lexer *l, u32 start, u8 delim)
 	if (lit.size >= 2 && lit.data[lit.size-1] == delim)
 		return token_new(TOKEN_ATTRVAL, l->buf+start, l->pos-start);
 
-	return token_new(TOKEN_INVALID, 0, 0);
+	return token_new(TOKEN_ERR, 0, 0);
 }
 
 static void lexer_skip_whitespace(Lexer *l)
@@ -232,8 +224,8 @@ static Token lexer_consume_token(Lexer *l)
 		return token_new(TOKEN_EOF, 0, 0);
 	}
 
-	Token token = {.type = TOKEN_INVALID};
-	u32 pos_start = l->pos;
+	Token token = {.type = TOKEN_ERR};
+	uint32_t pos_start = l->pos;
 	Codepoint ch, next;
 
 	ch = lexer_consume_char(l);
@@ -294,7 +286,7 @@ static Token lexer_consume_token(Lexer *l)
 }
 
 // All text that is not markup is character data.
-static String8 lexer_consume_chardata(Lexer *l, u32 start)
+static String8 lexer_consume_chardata(Lexer *l, uint32_t start)
 {
 	// TODO: Handle CDATA close delimiter.
 
@@ -326,7 +318,6 @@ static Element *parser_parse_element(Parser *p, Arena *arena)
 
 	Element *elem = arena_alloc(arena, 1, Element);
 	elem->name = token.str;
-	elem->attrs = attrs_new(arena, 32);
 
 	while (1) {
 		lexer_skip_whitespace(&p->lexer);
@@ -347,7 +338,7 @@ static Element *parser_parse_element(Parser *p, Arena *arena)
 
 		String8 value = token.str;
 
-		attrs_set(elem->attrs, name, value);
+		*upsert(&elem->attrs, name, arena) = value;
 	};
 
 	switch (token.type) {
@@ -357,7 +348,7 @@ static Element *parser_parse_element(Parser *p, Arena *arena)
 		while (1) {
 			// TODO: Whitespace handling. Right now, leading character data
 			// whitespace isn't preserved.
-			u32 start = p->lexer.pos;
+			uint32_t start = p->lexer.pos;
 			lexer_skip_whitespace(&p->lexer);
 			token = lexer_consume_token(&p->lexer);
 			if (token.type == TOKEN_LTS) {
@@ -456,6 +447,7 @@ static Element *parser_parse(Parser *p, Arena *arena)
 	return root;
 }
 
+#if 0
 static void treewalk(Element *e, s32 lvl)
 {
 	if (!e) return;
@@ -463,7 +455,7 @@ static void treewalk(Element *e, s32 lvl)
 	for (s32 i = 0; i < lvl; ++i)
 		printf("    ");
 	printf("<%.*s", (int)e->name.size, e->name.data);
-	for (u32 i = 0; i < e->attrs.len; ++i) {
+	for (uint32_t i = 0; i < e->attrs.len; ++i) {
 		if (e->attrs.arr[i].name.data) {
 			printf(" %.*s=%.*s",
 					(int)e->attrs.arr[i].name.size, e->attrs.arr[i].name.data,
@@ -480,24 +472,23 @@ static void treewalk(Element *e, s32 lvl)
 		printf("    ");
 	printf("</%.*s>\n", (int)e->name.size, e->name.data);
 }
+#endif
 
 static void generate_event_listeners(Element *interface)
 {
 	Element *e;
-	Attribute *attr;
+	String8 *val;
 
-	attr = attrs_get(interface->attrs, str8_lit("name"));
-	String8 interface_name = str8_unquote(attr->value);
+	val = upsert(&interface->attrs, str8_lit("name"), 0);
+	String8 interface_name = str8_unquote(*val);
 
-	fprintf(stdout, "struct %.*s_listener {\n",
-			(int)interface_name.size, interface_name.data);
+	fprintf(stdout, "struct %.*s_listener {\n", STR_ARGS(interface_name));
 
 	for (e = interface->children.head; e; e = e->next) {
 		if (str8_eq(e->name, str8_lit("event"))) {
-			attr = attrs_get(e->attrs, str8_lit("name"));
-			String8 event_name = str8_unquote(attr->value);
-			fprintf(stdout, "\tvoid (*%.*s)(",
-					(int)event_name.size, event_name.data);
+			val = upsert(&e->attrs, str8_lit("name"), 0);
+			String8 event_name = str8_unquote(*val);
+			fprintf(stdout, "\tvoid (*%.*s)(", STR_ARGS(event_name));
 
 			int arg_count = 0;
 			for (Element *ee = e->children.head; ee; ee = ee->next) {
@@ -508,13 +499,13 @@ static void generate_event_listeners(Element *interface)
 
 			for (Element *ee = e->children.head; ee; ee = ee->next) {
 				if (str8_eq(ee->name, str8_lit("arg"))) {
-					attr = attrs_get(ee->attrs, str8_lit("type"));
-					String8 type = str8_unquote(attr->value);
-					fprintf(stdout, "%.*s ", (int)type.size, type.data);
+					val = upsert(&ee->attrs, str8_lit("type"), 0);
+					String8 arg_type = str8_unquote(*val);
+					fprintf(stdout, "%.*s ", STR_ARGS(arg_type));
 
-					attr = attrs_get(ee->attrs, str8_lit("name"));
-					String8 arg_name = str8_unquote(attr->value);
-					fprintf(stdout, "%.*s", (int)arg_name.size, arg_name.data);
+					val = upsert(&ee->attrs, str8_lit("name"), 0);
+					String8 arg_name = str8_unquote(*val);
+					fprintf(stdout, "%.*s", STR_ARGS(arg_name));
 
 					if (--arg_count) {
 						fprintf(stdout, ", ");
@@ -534,9 +525,9 @@ static void generate_header(Element *root)
 	Element *e;
 	for (e = root->children.head; e; e = e->next) {
 		if (str8_eq(e->name, str8_lit("interface"))) {
-			Attribute *attr = attrs_get(e->attrs, str8_lit("name"));
-			String8 value = str8_unquote(attr->value);
-			fprintf(stdout, "struct %.*s;\n", (int)value.size, value.data);
+			String8 *attr = upsert(&e->attrs, str8_lit("name"), 0);
+			String8 value = str8_unquote(*attr);
+			fprintf(stdout, "struct %.*s;\n", STR_ARGS(value));
 		}
 	}
 
@@ -551,7 +542,7 @@ static void generate_header(Element *root)
 
 int main(int argc, char **argv)
 {
-	u64 memsize = MiB(4);
+	uint64_t memsize = MiB(4);
 	void *mem = mmap(0, memsize, PROT_READ|PROT_WRITE, MAP_ANONYMOUS|MAP_PRIVATE, -1, 0);
 	if (mem == MAP_FAILED) {
 		fatal("scanner: mmap failed\n");
@@ -560,8 +551,8 @@ int main(int argc, char **argv)
 	Arena arena;
 	arena_init(&arena, mem, memsize);
 
-	u32 bufsize = KiB(200);
-	u8 *buf = arena_alloc_align(&arena, bufsize, 1);
+	uint32_t bufsize = KiB(200);
+	uint8_t *buf = arena_alloc_align(&arena, bufsize, 1);
 
 	ssize_t n = read(STDIN_FILENO, buf, bufsize);
 	if (n < 0) {
@@ -573,9 +564,9 @@ int main(int argc, char **argv)
 	lexer_init(&parser.lexer, buf, n);
 
 	Element *root = parser_parse(&parser, &arena);
-	treewalk(root, 0);
+	// treewalk(root, 0);
 
-	printf("\n");
+	// printf("\n");
 	generate_header(root);
 
 	munmap(mem, memsize);
