@@ -78,8 +78,7 @@ static String string(uint8_t *data, uint64_t size)
 
 static int str_eq(String a, String b)
 {
-    if (a.size != b.size) return 0;
-    return a.size == 0 || memcmp(a.data, b.data, a.size) == 0;
+	return a.size == b.size && !memcmp(a.data, b.data, a.size);
 }
 
 #define STR_FMT     "%.*s"
@@ -621,8 +620,7 @@ static void generate_event_dispatch_functions(Element *interface)
     for (Element *e = interface->children.head; e; e = e->next) {
         if (str_eq(e->name, STR_LIT("event"))) {
             String *event_name = attr_get(&e->attrs, STR_LIT("name"), 0);
-            fprintf(stdout, "\tcase %d: // "STR_FMT"\n", op++, STR_ARGS(*event_name));
-            fprintf(stdout, "\t{\n");
+            fprintf(stdout, "\tcase %d: { // "STR_FMT"\n", op++, STR_ARGS(*event_name));
 
             int arg_count = 0;
             for (Element *a = e->children.head; a; a = a->next) {
@@ -650,7 +648,8 @@ static void generate_event_dispatch_functions(Element *interface)
             }
             fprintf(stdout, ");\n");
 
-            fprintf(stdout, "\t} break;\n");
+			fprintf(stdout, "\t\tbreak;\n");
+            fprintf(stdout, "\t}\n");
         }
     }
 
@@ -658,9 +657,31 @@ static void generate_event_dispatch_functions(Element *interface)
     fprintf(stdout, "}\n");
 }
 
+static void generate_add_event_listener_functions(Element *root)
+{
+
+	for (Element *e = root->children.head; e; e = e->next) {
+		if (str_eq(e->name, STR_LIT("interface"))) {
+			String *interface_name = attr_get(&e->attrs, STR_LIT("name"), 0);
+			fprintf(stdout, "void "STR_FMT"_add_listener(struct "STR_FMT" *"STR_FMT", struct "STR_FMT"_listener *"STR_FMT"_listener)\n",
+					STR_ARGS(*interface_name), STR_ARGS(*interface_name), STR_ARGS(*interface_name), STR_ARGS(*interface_name), STR_ARGS(*interface_name));
+			fprintf(stdout, "{\n");
+			fprintf(stdout, "\tstruct wl_object *wl_object = (struct wl_object *)"STR_FMT";\n", STR_ARGS(*interface_name));
+			fprintf(stdout, "\twl_object->listener = "STR_FMT"_listener;\n", STR_ARGS(*interface_name));
+			fprintf(stdout, "}\n");
+		}
+	}
+}
+
 static void generate_header(Element *root)
 {
     Element *e;
+
+	fprintf(stdout,
+			"#define int int32_t\n"
+			"#define uint uint32_t\n"
+			"#define string char *\n"
+			"#define object wl_object *\n");
 
     for (e = root->children.head; e; e = e->next) {
         if (str_eq(e->name, STR_LIT("interface"))) {
@@ -684,6 +705,16 @@ static void generate_header(Element *root)
             generate_event_dispatch_functions(e);
         }
     }
+
+	fprintf(stdout, "\n");
+
+	generate_add_event_listener_functions(root);
+
+	fprintf(stdout,
+			"#undef int\n"
+			"#undef uint\n"
+			"#undef string\n"
+			"#undef object\n");
 }
 
 int main(int argc, char **argv)
@@ -710,9 +741,6 @@ int main(int argc, char **argv)
     lexer_init(&parser.lexer, buf, n);
 
     Element *root = parser_parse(&parser, &arena);
-    // treewalk(root, 0);
-
-    // printf("\n");
     generate_header(root);
 
     munmap(mem, memsize);
